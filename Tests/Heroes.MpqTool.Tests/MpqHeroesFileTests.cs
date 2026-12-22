@@ -1,4 +1,7 @@
-﻿namespace Heroes.MpqTool.Tests;
+﻿using System.Buffers.Binary;
+using System.Text;
+
+namespace Heroes.MpqTool.Tests;
 
 [TestClass]
 public class MpqHeroesFileTests
@@ -39,5 +42,43 @@ public class MpqHeroesFileTests
     public void Open_EmtpyFileName_ThrowsException()
     {
         Assert.ThrowsExactly<ArgumentException>(() => MpqHeroesFile.Open(string.Empty));
+    }
+
+    [TestMethod]
+    [DataRow("", DisplayName = "Empty")]
+    [DataRow("Standard Data: Test.StormMod\r\n", DisplayName = "Shorter than a header")]
+    [DataRow("Standard Data: HeroesTest.StormMod", DisplayName = "Longer than a header")]
+    public void Open_NotAnMpqFile_ThrowsException(string content)
+    {
+        AssertHeaderNotFound(Encoding.UTF8.GetBytes(content));
+    }
+
+    [TestMethod]
+    public void Open_UserDataHeaderPointsPastEnd_ThrowsException()
+    {
+        byte[] data = new byte[64];
+        "MPQ\x1B"u8.CopyTo(data);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), 0x400); // offset of the MPQ header
+
+        AssertHeaderNotFound(data);
+    }
+
+    [TestMethod]
+    public void Open_ExtendedHeaderIsCutOff_ThrowsException()
+    {
+        byte[] data = new byte[40]; // a format version 1 header is 44 bytes
+        "MPQ\x1A"u8.CopyTo(data);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(12), 1); // format version
+
+        AssertHeaderNotFound(data);
+    }
+
+    private static void AssertHeaderNotFound(byte[] data)
+    {
+        using MemoryStream stream = new(data);
+
+        MpqHeroesToolException exception = Assert.ThrowsExactly<MpqHeroesToolException>(() => MpqHeroesFile.Open(stream));
+
+        Assert.AreEqual("Could not locate the header", exception.Message);
     }
 }

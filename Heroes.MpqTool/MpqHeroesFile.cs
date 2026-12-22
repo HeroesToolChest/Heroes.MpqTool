@@ -11,6 +11,7 @@ public static class MpqHeroesFile
     /// <param name="path">The path to the MPQ file.</param>
     /// <returns>An <see cref="MpqHeroesArchive"/>.</returns>
     /// <exception cref="ArgumentException"><paramref name="path"/> cannot be <see langword="null"/> or empty.</exception>
+    /// <exception cref="MpqHeroesToolException">The file is not an MPQ file.</exception>
     public static MpqHeroesArchive Open(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -38,6 +39,7 @@ public static class MpqHeroesFile
     /// </param>
     /// <returns>An <see cref="MpqHeroesArchive"/>.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> is <see langword="null"/>.</exception>
+    /// <exception cref="MpqHeroesToolException">The stream is not of an MPQ file.</exception>
     public static MpqHeroesArchive Open(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);

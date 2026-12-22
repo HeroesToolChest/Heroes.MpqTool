@@ -76,14 +76,14 @@ internal sealed class MpqHeader
 
         // The archive starts with either the MPQ header or a user data header (replays and maps).
         // The third field of the user data header is the offset of the MPQ header.
-        stream.ReadExactly(buffer[..Size]);
+        ReadHeaderBytes(stream, buffer[..Size]);
         long headerOffset = 0;
 
         if (BinaryPrimitives.ReadUInt32LittleEndian(buffer) == UserDataId)
         {
             headerOffset = BinaryPrimitives.ReadUInt32LittleEndian(buffer[8..]);
             stream.Position = archiveStart + headerOffset;
-            stream.ReadExactly(buffer[..Size]);
+            ReadHeaderBytes(stream, buffer[..Size]);
         }
 
         if (BinaryPrimitives.ReadUInt32LittleEndian(buffer) != MpqId)
@@ -92,10 +92,17 @@ internal sealed class MpqHeader
         int length = BinaryPrimitives.ReadUInt16LittleEndian(buffer[12..]) >= 1 ? ExtendedSize : Size;
 
         if (length > Size)
-            stream.ReadExactly(buffer[Size..length]);
+            ReadHeaderBytes(stream, buffer[Size..length]);
 
         BitReader bitReader = new(buffer[..length], EndianType.LittleEndian);
 
         return new MpqHeader(ref bitReader, headerOffset);
+    }
+
+    // A stream that ends before the header does isn't an MPQ archive, so report it the same way as a missing header.
+    private static void ReadHeaderBytes(Stream stream, Span<byte> buffer)
+    {
+        if (stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false) != buffer.Length)
+            throw new MpqHeroesToolException("Could not locate the header");
     }
 }

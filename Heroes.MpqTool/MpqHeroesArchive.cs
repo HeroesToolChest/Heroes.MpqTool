@@ -33,6 +33,11 @@ public class MpqHeroesArchive : IDisposable
     private MpqHash[] _mpqHashes;
     private bool _isDisposed = false;
 
+#if NET11_0_OR_GREATER
+    // Reused for every zlib block, created when it's first needed.
+    private ZLibDecoder? _zlibDecoder;
+#endif
+
     internal MpqHeroesArchive(Stream stream)
     {
         _archiveStream = stream ?? throw new ArgumentNullException(nameof(stream));
@@ -278,6 +283,9 @@ public class MpqHeroesArchive : IDisposable
             if (disposing)
             {
                 _archiveStream?.Dispose();
+#if NET11_0_OR_GREATER
+                _zlibDecoder?.Dispose();
+#endif
             }
 
             _isDisposed = true;
@@ -349,51 +357,7 @@ public class MpqHeroesArchive : IDisposable
         DecryptBlock(table, HashString(key, 0x300));
     }
 
-    // source[offset] is the compression type and the compressed data follows it.
-    private static void DecompressByteData(byte[] source, int offset, int length, Span<byte> destination)
-    {
-        if (length < 1)
-            throw new MpqHeroesToolException("Insufficient data or invalid data length");
-
-        byte compressionType = source[offset];
-
-        switch (compressionType)
-        {
-            case 1: // Huffman
-                throw new MpqHeroesToolException("Huffman not yet supported");
-            case 2: // ZLib/Deflate
-                ZlibDecompress(source, offset + 1, length - 1, destination);
-                break;
-            case 8: // PKLib/Impode
-                throw new MpqHeroesToolException("PKLib/Impode not yet supported");
-            case 0x10:
-                BZip2Decoder.Decompress(source.AsSpan(offset + 1, length - 1), destination);
-                break;
-            case 0x80: // IMA ADPCM Stereo
-                throw new MpqHeroesToolException("IMA ADPCM Stereo not yet supported");
-            case 0x40: // IMA ADPCM Mono
-                throw new MpqHeroesToolException("IMA ADPCM Mono not yet supported");
-            case 0x12:
-                throw new MpqHeroesToolException("LZMA compression not yet supported");
-
-            // Combos
-            case 0x22:
-                throw new MpqHeroesToolException("Sparse compression + Deflate compression not yet supported");
-            case 0x30:
-                throw new MpqHeroesToolException("Sparse compression + BZip2 compression not yet supported");
-            case 0x41:
-                throw new MpqHeroesToolException("Not yet supported");
-            case 0x48:
-                throw new MpqHeroesToolException("Not yet supported");
-            case 0x81:
-                throw new MpqHeroesToolException("Not yet supported");
-            case 0x88:
-                throw new MpqHeroesToolException("Not yet supported");
-            default:
-                throw new MpqHeroesToolException("Compression is not yet supported: 0x" + compressionType.ToString("X"));
-        }
-    }
-
+#if !NET11_0_OR_GREATER
     private static void ZlibDecompress(byte[] source, int offset, int count, Span<byte> destination)
     {
         using MemoryStream memoryStream = new(source, offset, count, writable: false);
@@ -401,6 +365,7 @@ public class MpqHeroesArchive : IDisposable
 
         stream.ReadExactly(destination);
     }
+#endif
 
     [MemberNotNull(nameof(_mpqHeader))]
     private void SetMpqHeader(Stream stream)
@@ -627,6 +592,70 @@ public class MpqHeroesArchive : IDisposable
                 ArrayPool<byte>.Shared.Return(compressed);
         }
     }
+
+    // source[offset] is the compression type and the compressed data follows it.
+    private void DecompressByteData(byte[] source, int offset, int length, Span<byte> destination)
+    {
+        if (length < 1)
+            throw new MpqHeroesToolException("Insufficient data or invalid data length");
+
+        byte compressionType = source[offset];
+
+        switch (compressionType)
+        {
+            case 1: // Huffman
+                throw new MpqHeroesToolException("Huffman not yet supported");
+            case 2: // ZLib/Deflate
+                ZlibDecompress(source, offset + 1, length - 1, destination);
+                break;
+            case 8: // PKLib/Impode
+                throw new MpqHeroesToolException("PKLib/Impode not yet supported");
+            case 0x10:
+                BZip2Decoder.Decompress(source.AsSpan(offset + 1, length - 1), destination);
+                break;
+            case 0x80: // IMA ADPCM Stereo
+                throw new MpqHeroesToolException("IMA ADPCM Stereo not yet supported");
+            case 0x40: // IMA ADPCM Mono
+                throw new MpqHeroesToolException("IMA ADPCM Mono not yet supported");
+            case 0x12:
+                throw new MpqHeroesToolException("LZMA compression not yet supported");
+
+            // Combos
+            case 0x22:
+                throw new MpqHeroesToolException("Sparse compression + Deflate compression not yet supported");
+            case 0x30:
+                throw new MpqHeroesToolException("Sparse compression + BZip2 compression not yet supported");
+            case 0x41:
+                throw new MpqHeroesToolException("Not yet supported");
+            case 0x48:
+                throw new MpqHeroesToolException("Not yet supported");
+            case 0x81:
+                throw new MpqHeroesToolException("Not yet supported");
+            case 0x88:
+                throw new MpqHeroesToolException("Not yet supported");
+            default:
+                throw new MpqHeroesToolException("Compression is not yet supported: 0x" + compressionType.ToString("X"));
+        }
+    }
+
+#if NET11_0_OR_GREATER
+    private void ZlibDecompress(byte[] source, int offset, int count, Span<byte> destination)
+    {
+        _zlibDecoder ??= new ZLibDecoder();
+        _zlibDecoder.Reset();
+
+        // The destination is allowed to be smaller than the data, so the status can be DestinationTooSmall when it's been filled.
+        // (ZLibDecoder.TryDecompress can't be used because it fails for that.)
+        OperationStatus status = _zlibDecoder.Decompress(source.AsSpan(offset, count), destination, out _, out int written);
+
+        // the same exceptions as ZLibStream
+        if (status == OperationStatus.InvalidData)
+            throw new InvalidDataException("The zlib data is invalid.");
+
+        if (written < destination.Length)
+            throw new EndOfStreamException("The zlib data ended before the destination was filled.");
+    }
+#endif
 
     private bool TryGetHashEntry(ReadOnlySpan<char> fileName, out MpqHash hash, bool normalizeSlashes = false)
     {

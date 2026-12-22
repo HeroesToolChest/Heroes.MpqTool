@@ -1,4 +1,5 @@
-﻿using System.Security.Cryptography;
+﻿using System.IO.Compression;
+using System.Security.Cryptography;
 
 namespace Heroes.MpqTool.Tests;
 
@@ -615,6 +616,77 @@ public class MpqHeroesArchiveTests
             // assert
             Assert.IsTrue(buffer.AsSpan().SequenceEqual(ReadAll(stream)), $"Mismatch for {entry}");
         }
+    }
+
+    [TestMethod]
+    [DataRow("mapModFile1.s2ma", "MapInfo", DisplayName = "zlib")]
+    [DataRow("replayFile2.StormR", "replay.details", DisplayName = "bzip2")]
+    public void DecompressEntry_SingleUnitAsSmallerBuffer_FillsBuffer(string file, string entryName)
+    {
+        // arrange
+        using MpqHeroesArchive mpqHeroesArchive = OpenArchive(file);
+        MpqHeroesArchiveEntry entry = mpqHeroesArchive.GetEntry(entryName);
+        byte[] expected = new byte[entry.FileSize];
+        mpqHeroesArchive.DecompressEntry(entry, expected);
+
+        foreach (int size in new[] { 0, 1, 500, expected.Length - 1 })
+        {
+            byte[] buffer = new byte[size];
+
+            // act
+            mpqHeroesArchive.DecompressEntry(entry, buffer);
+
+            // assert
+            Assert.IsTrue(expected.AsSpan(0, size).SequenceEqual(buffer), $"Mismatch for size {size}");
+        }
+    }
+
+    [TestMethod]
+    public void DecompressEntry_InvalidZlibData_ThrowsExceptionAndOtherEntriesStillDecompress()
+    {
+        // arrange
+        byte[] archive = File.ReadAllBytes(Path.Join(_mpqDirectory, "mapModFile1.s2ma"));
+        MpqHeroesArchiveEntry entry;
+
+        using (MpqHeroesArchive original = MpqHeroesFile.Open(new MemoryStream(archive)))
+            entry = original.GetEntry("MapInfo");
+
+        // the compression type and the two byte zlib header come before the first deflate block
+        archive[entry.FilePosition] = 2;
+        archive.AsSpan((int)entry.FilePosition + 3, 8).Fill(0xFF);
+
+        using MpqHeroesArchive mpqHeroesArchive = MpqHeroesFile.Open(new MemoryStream(archive));
+
+        // act / assert
+        Assert.ThrowsExactly<InvalidDataException>(() => mpqHeroesArchive.DecompressEntry(entry));
+
+        using Stream stream = mpqHeroesArchive.DecompressEntry(mpqHeroesArchive.GetEntry("t3CellFlags"));
+
+        Assert.AreEqual("9DC5E0A47857BE257AB17711FB9C1F37618FE7E8B737440738E2610C513AC5A0", Convert.ToHexString(SHA256.HashData(stream)));
+    }
+
+    [TestMethod]
+    public void DecompressEntry_ZlibDataEndsEarly_ThrowsException()
+    {
+        // arrange
+        byte[] archive = File.ReadAllBytes(Path.Join(_mpqDirectory, "mapModFile1.s2ma"));
+        MpqHeroesArchiveEntry entry;
+
+        using (MpqHeroesArchive original = MpqHeroesFile.Open(new MemoryStream(archive)))
+            entry = original.GetEntry("MapInfo");
+
+        // replace the entry with valid zlib data that's shorter than the entry
+        using MemoryStream compressed = new();
+
+        using (ZLibStream zlibStream = new(compressed, CompressionMode.Compress, leaveOpen: true))
+            zlibStream.Write(new byte[10]);
+
+        compressed.ToArray().CopyTo(archive, (int)entry.FilePosition + 1);
+
+        using MpqHeroesArchive mpqHeroesArchive = MpqHeroesFile.Open(new MemoryStream(archive));
+
+        // act / assert
+        Assert.ThrowsExactly<EndOfStreamException>(() => mpqHeroesArchive.DecompressEntry(entry));
     }
 
     [TestMethod]

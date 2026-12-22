@@ -165,6 +165,68 @@ I have a dream that one day every valley shall be exalted, and every hill and mo
     }
 
     [TestMethod]
+    [DataRow(1_000)]
+    [DataRow(8_191)]
+    [DataRow(8_192)]
+    [DataRow(16_384)]
+    [DataRow(200_000)]
+    public void Decompress_RunsOfEveryLength_ReturnsOriginal(int length)
+    {
+        // arrange
+        // Runs of four or more are run-length encoded, and this has them at every position in a vector. The lengths are on both
+        // sides of where blocks start being walked in parallel, and 16384 is the size of the blocks in an MPQ entry.
+        byte[] original = CreateRuns(length);
+        byte[] compressed = Compress(original, 9, false);
+        byte[] decompressed = new byte[original.Length];
+
+        // act
+        BZip2Decoder.Decompress(compressed, decompressed);
+
+        // assert
+        Assert.IsTrue(original.AsSpan().SequenceEqual(decompressed));
+    }
+
+    [TestMethod]
+    public void Decompress_DestinationEndsAnywhereInRuns_FillsDestination()
+    {
+        // arrange
+        byte[] original = CreateRuns(2_000);
+        byte[] compressed = Compress(original, 9, false);
+
+        for (int length = 0; length < original.Length; length++)
+        {
+            byte[] decompressed = new byte[length];
+
+            // act
+            BZip2Decoder.Decompress(compressed, decompressed);
+
+            // assert
+            Assert.IsTrue(original.AsSpan(0, length).SequenceEqual(decompressed), $"Mismatch for length {length}");
+        }
+    }
+
+    [TestMethod]
+    public void Decompress_EveryShortLength_ReturnsOriginal()
+    {
+        // arrange
+        // the CRC is computed 64 bytes at a time and then in smaller pieces, so this covers what's left over
+        byte[] data = new byte[300];
+        new Random(7).NextBytes(data);
+
+        for (int length = 1; length <= data.Length; length++)
+        {
+            byte[] compressed = Compress(data[..length], 1, false);
+            byte[] decompressed = new byte[length];
+
+            // act
+            BZip2Decoder.Decompress(compressed, decompressed);
+
+            // assert
+            Assert.IsTrue(data.AsSpan(0, length).SequenceEqual(decompressed), $"Mismatch for length {length}");
+        }
+    }
+
+    [TestMethod]
     public void Decompress_PeriodicBlock_ReturnsOriginal()
     {
         // arrange
@@ -316,6 +378,24 @@ I have a dream that one day every valley shall be exalted, and every hill and mo
     }
 
     // "ab" 300000 times
+    // Data made of runs of 1 to 300 equal bytes, mostly short ones.
+    private static byte[] CreateRuns(int length)
+    {
+        Random random = new(11);
+        byte[] data = new byte[length];
+        int position = 0;
+
+        while (position < length)
+        {
+            int runLength = Math.Min(length - position, random.Next(8) == 0 ? random.Next(1, 301) : random.Next(1, 9));
+
+            data.AsSpan(position, runLength).Fill((byte)random.Next(6));
+            position += runLength;
+        }
+
+        return data;
+    }
+
     private static byte[] CreatePeriodicData()
     {
         byte[] data = new byte[600_000];

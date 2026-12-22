@@ -6,7 +6,9 @@
 // So instead of a general purpose stream, this decodes from a span straight into the destination.
 
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
@@ -16,6 +18,10 @@ namespace Heroes.MpqTool.BZip2;
 /// <summary>
 /// Decompresses bzip2 data.
 /// </summary>
+/// <remarks>
+/// The small methods with hot loops use <see cref="MethodImplOptions.AggressiveOptimization"/>. With tiered compilation they'd run
+/// unoptimized at first, for long enough to make the first replay in a process noticeably slower.
+/// </remarks>
 internal static class BZip2Decoder
 {
     private const int BlockSizeMultiple = 100000;
@@ -30,17 +36,26 @@ internal static class BZip2Decoder
     // Huffman codes up to this many bits long are decoded with a single table lookup.
     private const int LookupBits = 10;
 
-    // Blocks at least this long are walked with several chains at once (see TryWalkInParallel). Shorter ones fit in the CPU cache.
-    private const int ParallelWalkMinLength = 1 << 16;
-    private const int WalkLanes = 8;
-    private const int WalkStarts = 64;
-    private const int WalkSlotLength = 1 << 12;
+    // Blocks at least this long are walked with several chains at once (see TryWalkInParallel). It isn't worth setting up for shorter ones.
+    private const int ParallelWalkMinLength = 1 << 13;
+    private const int WalkLanes = 16;
+    private const int WalkStarts = 32;
+    private const int WalkSlotLength = 1 << 11;
+
+    // The top bit of an entry marks where a chain starts. This is where it ends up in the entry's link.
+    private const int WalkMark = 1 << 23;
 
     private const ulong BlockMagic = 0x314159265359;
     private const ulong EndOfStreamMagic = 0x177245385090;
 
+    private const uint CrcPolynomial = 0x04C11DB7;
+
     // Slicing-by-8 tables for the (MSB first) CRC-32 that bzip2 uses.
     private static readonly uint[] _crcTables = BuildCrcTables();
+
+    // See UpdateCrcByFolding.
+    private static readonly Vector128<ulong> _foldBy64Bytes = BuildFoldMultipliers(512);
+    private static readonly Vector128<ulong> _foldBy16Bytes = BuildFoldMultipliers(128);
 
     // The intervals between the bytes flipped in a randomised block.
     private static ReadOnlySpan<int> RNums =>
@@ -126,7 +141,8 @@ internal static class BZip2Decoder
 
         // A block holds the run-length encoded data, which is at most 5/4 the size of the decompressed data,
         // so for small entries the block buffer can be smaller than the maximum the level allows. It grows if it has to.
-        int[] tt = ArrayPool<int>.Shared.Rent((int)Math.Min(maxBlockLength, (destination.Length * 5L / 4) + 16));
+        byte[] block = ArrayPool<byte>.Shared.Rent((int)Math.Min(maxBlockLength, (destination.Length * 5L / 4) + 16));
+        int[]? tt = null;
 
         try
         {
@@ -160,13 +176,22 @@ internal static class BZip2Decoder
                 uint storedBlockCrc = input.GetBits(32);
                 bool randomised = input.GetBits(1) != 0;
                 int origPtr = (int)input.GetBits(24);
-                int blockLength = ReadBlock(ref input, tables, ref tt, maxBlockLength);
+                int blockLength = ReadBlock(ref input, tables, ref block, maxBlockLength);
 
                 if (origPtr >= blockLength)
                     throw new IOException("BZip2 data error: the original pointer is out of range.");
 
+                if (tt is null || tt.Length < blockLength)
+                {
+                    if (tt is not null)
+                        ArrayPool<int>.Shared.Return(tt);
+
+                    tt = null;
+                    tt = ArrayPool<int>.Shared.Rent(blockLength);
+                }
+
                 Span<byte> blockDestination = destination[written..];
-                int blockWritten = UndoTransforms(tt.AsSpan(0, blockLength), tables.ByteCounts, origPtr, randomised, blockDestination, out bool complete);
+                int blockWritten = UndoTransforms(block, tt.AsSpan(0, blockLength), tables.ByteCounts, origPtr, randomised, blockDestination, out bool complete);
 
                 // the destination filled up part way through the block, so the block's CRC can't be checked
                 if (!complete)
@@ -183,14 +208,17 @@ internal static class BZip2Decoder
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(tt);
+            ArrayPool<byte>.Shared.Return(block);
+
+            if (tt is not null)
+                ArrayPool<int>.Shared.Return(tt);
         }
     }
 
     // Reads the symbols of a block and undoes the run-length (RUNA/RUNB) and move-to-front encodings.
-    // The resulting bytes are stored in tt (one per int) and the count of each byte value in tables.ByteCounts.
+    // The resulting bytes are stored in buffer and the count of each byte value in tables.ByteCounts.
     // Returns the number of bytes in the block.
-    private static int ReadBlock(ref BitInput input, DecoderTables tables, ref int[] tt, int maxBlockLength)
+    private static int ReadBlock(ref BitInput input, DecoderTables tables, ref byte[] buffer, int maxBlockLength)
     {
         // The byte values used in the block, as a bitmap of which ranges of 16 are used, followed by a bitmap of each used range.
         // They make up the starting move-to-front list.
@@ -247,8 +275,8 @@ internal static class BZip2Decoder
         ulong bits = input.Buffer;
         int bitCount = input.Count;
 
-        int capacity = Math.Min(tt.Length, maxBlockLength);
-        Span<int> block = tt.AsSpan(0, capacity);
+        int capacity = Math.Min(buffer.Length, maxBlockLength);
+        Span<byte> block = buffer.AsSpan(0, capacity);
         int length = 0;
 
         int nextSelector = 0;
@@ -312,10 +340,16 @@ internal static class BZip2Decoder
             if (runLength > 0)
             {
                 if (runLength > capacity - length)
-                    Grow(ref tt, ref block, ref capacity, length, length + runLength, maxBlockLength);
+                    Grow(ref buffer, ref block, ref capacity, length, length + runLength, maxBlockLength);
 
                 byte front = mtf[0];
-                block.Slice(length, runLength).Fill(front);
+
+                // most runs are short, so skip the call to Fill for them
+                if (Vector128.IsHardwareAccelerated && runLength <= Vector256<byte>.Count && capacity - length >= Vector256<byte>.Count)
+                    Vector256.Create(front).CopyTo(block.Slice(length, Vector256<byte>.Count));
+                else
+                    block.Slice(length, runLength).Fill(front);
+
                 byteCounts[front] += runLength;
                 length += runLength;
 
@@ -330,7 +364,7 @@ internal static class BZip2Decoder
             byte value = MoveToFront(mtf, symbol - 1);
 
             if (length == capacity)
-                Grow(ref tt, ref block, ref capacity, length, length + 1, maxBlockLength);
+                Grow(ref buffer, ref block, ref capacity, length, length + 1, maxBlockLength);
 
             block[length++] = value;
             byteCounts[value]++;
@@ -481,40 +515,55 @@ internal static class BZip2Decoder
     }
 
     // Undoes the Burrows-Wheeler transform (and the randomisation, if any) and then the initial run-length encoding of a block,
-    // writing the result to destination.
+    // writing the result to destination. tt is where the links are built, and is the length of the block.
     // Returns the number of bytes written. complete is false if the destination filled up before the end of the block.
-    private static int UndoTransforms(Span<int> tt, ReadOnlySpan<int> byteCounts, int origPtr, bool randomised, Span<byte> destination, out bool complete)
+    private static int UndoTransforms(byte[] block, Span<int> tt, ReadOnlySpan<int> byteCounts, int origPtr, bool randomised, Span<byte> destination, out bool complete)
     {
-        // cftab[b] is the number of bytes in the block that are less than b
-        Span<int> cftab = stackalloc int[256];
+        // where the run of each byte value starts and ends when the block's bytes are sorted
+        Span<int> starts = stackalloc int[256];
+        Span<int> ends = stackalloc int[256];
         int sum = 0;
 
         for (int i = 0; i < 256; i++)
         {
-            cftab[i] = sum;
+            starts[i] = sum;
             sum += byteCounts[i];
+            ends[i] = sum;
         }
 
-        // Link each position to the next one in the upper 24 bits, keeping the byte in the lower 8 bits.
+        // Sorting the block's bytes gives the first column of the transform, and each byte of it links to where it came from in
+        // the block. The entries hold the link in the upper 24 bits and the byte in the lower 8 bits.
         // (A block is at most 900000 long, so the link only needs 20 bits, which leaves the top bit free for TryWalkInParallel.)
-        for (int i = 0; i < tt.Length; i++)
+        // This works from both ends of the block at once, with separate counters, because blocks have a lot of repeated bytes and
+        // each one has to wait for the previous one's counter.
+        ReadOnlySpan<byte> blockBytes = block.AsSpan(0, tt.Length);
+
+        for (int i = 0, j = blockBytes.Length - 1; i <= j; i++, j--)
         {
-            int b = tt[i] & 0xFF;
-            tt[cftab[b]++] |= i << 8;
+            int low = blockBytes[i];
+            tt[starts[low]++] = (i << 8) | low;
+
+            if (i == j)
+                break;
+
+            int high = blockBytes[j];
+            tt[--ends[high]] = (j << 8) | high;
         }
 
-        int first = tt[origPtr] >>> 8;
         int slotCount = WalkStarts + (tt.Length / WalkSlotLength) + 1;
         bool walkInParallel = tt.Length >= ParallelWalkMinLength && !randomised;
-        byte[] walked = ArrayPool<byte>.Shared.Rent(walkInParallel ? slotCount * WalkSlotLength : tt.Length);
+
+        // everything about the block is in tt now, so its buffer can be reused if it's large enough
+        int walkedLength = walkInParallel ? slotCount * WalkSlotLength : tt.Length;
+        byte[] walked = block.Length >= walkedLength ? block : ArrayPool<byte>.Shared.Rent(walkedLength);
 
         try
         {
             RunLengthDecoder decoder = new(destination);
 
-            if (!walkInParallel || !TryWalkInParallel(tt, first, walked, slotCount, ref decoder))
+            if (!walkInParallel || !TryWalkInParallel(tt, origPtr, walked, slotCount, ref decoder))
             {
-                Walk(tt, first, walked.AsSpan(0, tt.Length));
+                Walk(tt, origPtr, walked.AsSpan(0, tt.Length));
 
                 if (randomised)
                     Derandomise(walked.AsSpan(0, tt.Length));
@@ -527,11 +576,13 @@ internal static class BZip2Decoder
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(walked);
+            if (walked != block)
+                ArrayPool<byte>.Shared.Return(walked);
         }
     }
 
     // Follows the links through the block from its first byte, writing out the bytes.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Walk(ReadOnlySpan<int> tt, int position, Span<byte> walked)
     {
         for (int i = 0; i < walked.Length; i++)
@@ -542,17 +593,18 @@ internal static class BZip2Decoder
         }
     }
 
-    // Walking a large block one link at a time is slow, because each step waits on the previous step's load, which is usually
-    // a cache miss. So this walks several chains at once: chains start at positions spread through the block (marked with the
+    // Walking a block one link at a time is slow, because each step waits on the previous step's load, which is a cache miss in
+    // a large block. So this walks several chains at once: chains start at positions spread through the block (marked with the
     // top bit), and each one runs until it reaches the start of another. The bytes go into fixed size slots that are linked in
     // order, and then run-length decoded in that order.
     // Returns false, without decoding anything, if the chains don't make one cycle through the whole block. That only happens
     // for a periodic block (like "abab...ab"), which Walk handles by going round its shorter cycle more than once.
-    private static bool TryWalkInParallel(Span<int> tt, int first, byte[] walked, int slotCount, ref RunLengthDecoder decoder)
+    private static bool TryWalkInParallel(Span<int> tt, int first, Span<byte> walked, int slotCount, ref RunLengthDecoder decoder)
     {
         // Slots 0 to WalkStarts - 1 are where the chains start, and the rest are for chains that fill their slot.
         // Slot 0 starts at the first byte of the block.
         Span<int> starts = stackalloc int[WalkStarts];
+        Span<int> startLinks = stackalloc int[WalkStarts];
         Span<int> slotLengths = stackalloc int[slotCount];
         Span<int> nextSlots = stackalloc int[slotCount];
 
@@ -564,65 +616,70 @@ internal static class BZip2Decoder
             starts[i] = start == first ? start + 1 : start;
         }
 
-        foreach (int start in starts)
-            tt[start] |= int.MinValue;
+        // The link of a marked entry has WalkMark set. No two entries have the same link, so it also tells which start it is.
+        for (int i = 0; i < WalkStarts; i++)
+        {
+            tt[starts[i]] |= int.MinValue;
+            startLinks[i] = tt[starts[i]] >>> 8;
+        }
 
-        Span<int> lanePositions = stackalloc int[WalkLanes];
-        Span<int> laneWrites = stackalloc int[WalkLanes];
-        Span<int> laneSlots = stackalloc int[WalkLanes];
+        // the state of each lane: the next position in its chain, where its next byte goes, and the slot that's in
+        Span<int> positions = stackalloc int[WalkLanes];
+        Span<int> writes = stackalloc int[WalkLanes];
+        Span<int> slots = stackalloc int[WalkLanes];
 
         int nextStart = 0;
         int nextSlot = WalkStarts;
-        int activeLanes = 0;
+        int lanes = 0;
         bool oneCycle = true;
 
-        for (int lane = 0; lane < WalkLanes; lane++)
+        while (true)
         {
-            laneSlots[lane] = nextStart;
-            lanePositions[lane] = StartChain(tt, starts[nextStart], walked, nextStart, out laneWrites[lane]);
-            nextStart++;
-            activeLanes++;
-        }
-
-        while (activeLanes > 0 && oneCycle)
-        {
-            for (int lane = 0; lane < WalkLanes; lane++)
+            // start new chains in the free lanes
+            while (lanes < WalkLanes && nextStart < WalkStarts)
             {
-                int slot = laneSlots[lane];
+                walked[nextStart * WalkSlotLength] = (byte)tt[starts[nextStart]];
+                positions[lanes] = startLinks[nextStart] & ~WalkMark;
+                writes[lanes] = (nextStart * WalkSlotLength) + 1;
+                slots[lanes] = nextStart;
+                lanes++;
+                nextStart++;
+            }
 
-                if (slot < 0)
-                    continue;
+            if (lanes == 0)
+                break;
 
-                int position = lanePositions[lane];
-                int entry = tt[position];
+            // step until one of the chains reaches a start or fills its slot
+            int steps = WalkSlotLength;
 
-                if (entry < 0)
+            for (int lane = 0; lane < lanes; lane++)
+                steps = Math.Min(steps, WalkSlotLength - (writes[lane] & (WalkSlotLength - 1)));
+
+            int stepped = StepLanes(tt, walked, positions[..lanes], writes[..lanes], steps);
+
+            // backwards, as a lane that ends is replaced with the last one
+            for (int lane = lanes - 1; lane >= 0; lane--)
+            {
+                int slot = slots[lane];
+                int position = positions[lane];
+
+                if ((position & WalkMark) != 0)
                 {
-                    // reached the start of another chain
-                    slotLengths[slot] = laneWrites[lane] - (slot * WalkSlotLength);
-                    nextSlots[slot] = starts.IndexOf(position);
+                    // the last step reached the start of another chain, so its byte isn't part of this one
+                    slotLengths[slot] = writes[lane] + stepped - 1 - (slot * WalkSlotLength);
+                    nextSlots[slot] = startLinks.IndexOf(position);
 
-                    if (nextStart < WalkStarts)
-                    {
-                        laneSlots[lane] = nextStart;
-                        lanePositions[lane] = StartChain(tt, starts[nextStart], walked, nextStart, out laneWrites[lane]);
-                        nextStart++;
-                    }
-                    else
-                    {
-                        laneSlots[lane] = -1;
-                        activeLanes--;
-                    }
-
+                    lanes--;
+                    positions[lane] = positions[lanes];
+                    writes[lane] = writes[lanes];
+                    slots[lane] = slots[lanes];
                     continue;
                 }
 
-                int write = laneWrites[lane];
-                walked[write++] = (byte)entry;
-                lanePositions[lane] = entry >>> 8;
+                writes[lane] += stepped;
 
                 // when the slot is full, the chain carries on in a new one
-                if ((write & (WalkSlotLength - 1)) == 0)
+                if ((writes[lane] & (WalkSlotLength - 1)) == 0)
                 {
                     // There are enough slots for the whole block, so running out means a chain is going round a cycle
                     // without any starts on it.
@@ -634,13 +691,14 @@ internal static class BZip2Decoder
 
                     slotLengths[slot] = WalkSlotLength;
                     nextSlots[slot] = nextSlot;
-                    laneSlots[lane] = nextSlot;
-                    write = nextSlot * WalkSlotLength;
+                    slots[lane] = nextSlot;
+                    writes[lane] = nextSlot * WalkSlotLength;
                     nextSlot++;
                 }
-
-                laneWrites[lane] = write;
             }
+
+            if (!oneCycle)
+                break;
         }
 
         foreach (int start in starts)
@@ -667,7 +725,7 @@ internal static class BZip2Decoder
 
         do
         {
-            if (!decoder.Decode(walked.AsSpan(current * WalkSlotLength, slotLengths[current])))
+            if (!decoder.Decode(walked.Slice(current * WalkSlotLength, slotLengths[current])))
                 break;
 
             current = nextSlots[current];
@@ -675,6 +733,39 @@ internal static class BZip2Decoder
         while (current != 0);
 
         return true;
+    }
+
+    // Moves every lane along by the same number of steps, writing out the bytes. Stops early after a step where any of them
+    // reached a marked entry, which leaves WalkMark set in the lane's position. Returns the number of steps taken.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int StepLanes(ReadOnlySpan<int> tt, Span<byte> walked, Span<int> positions, ReadOnlySpan<int> writes, int steps)
+    {
+        // This is the hottest loop for large blocks, so it goes without bounds checks. Every link in tt is the index of an entry in
+        // it, and the caller makes sure that each lane has room for the steps in its slot.
+        ref int entries = ref MemoryMarshal.GetReference(tt);
+        ref byte output = ref MemoryMarshal.GetReference(walked);
+        ref int position = ref MemoryMarshal.GetReference(positions);
+        ref int write = ref MemoryMarshal.GetReference(writes);
+        nuint lanes = (nuint)positions.Length;
+
+        for (int step = 0; step < steps; step++)
+        {
+            int all = 0;
+
+            for (nuint lane = 0; lane < lanes; lane++)
+            {
+                int entry = Unsafe.Add(ref entries, Unsafe.Add(ref position, lane));
+
+                all |= entry;
+                Unsafe.Add(ref output, Unsafe.Add(ref write, lane) + step) = (byte)entry;
+                Unsafe.Add(ref position, lane) = entry >>> 8;
+            }
+
+            if (all < 0)
+                return step + 1;
+        }
+
+        return steps;
     }
 
     // Old versions of bzip2 (and some other encoders) "randomise" blocks they find slow to sort, by flipping the lowest bit of
@@ -698,17 +789,6 @@ internal static class BZip2Decoder
             if (toGo == 1)
                 walked[i] ^= 1;
         }
-    }
-
-    // Starts a chain at a (marked) start position by writing out its byte. Returns the next position.
-    private static int StartChain(ReadOnlySpan<int> tt, int start, byte[] walked, int slot, out int write)
-    {
-        int entry = tt[start] & int.MaxValue;
-
-        walked[slot * WalkSlotLength] = (byte)entry;
-        write = (slot * WalkSlotLength) + 1;
-
-        return entry >>> 8;
     }
 
     // Moves list[index] to the front of the 256 byte list and returns it.
@@ -762,26 +842,28 @@ internal static class BZip2Decoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte MoveToFrontAvx2(Span<byte> list, int index)
     {
-        byte value = list[index];
+        // no bounds checks, as index is less than the length of the list, which is a multiple of 32
+        ref byte start = ref MemoryMarshal.GetReference(list);
+        byte value = Unsafe.Add(ref start, index);
         Vector256<byte> below = Vector256.Create(value);
-        int lastChunk = index >> 5;
+        nuint offset = 0;
 
-        for (int chunk = 0; chunk < lastChunk; chunk++)
+        for (; index >= 32; index -= 32)
         {
-            Span<byte> slot = list.Slice(chunk * 32, 32);
-            Vector256<byte> current = Vector256.Create<byte>(slot);
+            Vector256<byte> current = Vector256.LoadUnsafe(ref start, offset);
 
-            MoveUpOne(current, below).CopyTo(slot);
+            MoveUpOne(current, below).StoreUnsafe(ref start, offset);
             below = current;
+            offset += 32;
         }
 
-        Span<byte> lastSlot = list.Slice(lastChunk * 32, 32);
-        Vector256<byte> last = Vector256.Create<byte>(lastSlot);
+        // in the 32 bytes holding index, only the bytes up to it move
+        Vector256<byte> last = Vector256.LoadUnsafe(ref start, offset);
         Vector256<byte> movedLanes = Vector256.LessThanOrEqual(
             Vector256.Create((byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31),
-            Vector256.Create((byte)(index & 31)));
+            Vector256.Create((byte)index));
 
-        Vector256.ConditionalSelect(movedLanes, MoveUpOne(last, below), last).CopyTo(lastSlot);
+        Vector256.ConditionalSelect(movedLanes, MoveUpOne(last, below), last).StoreUnsafe(ref start, offset);
 
         return value;
     }
@@ -805,18 +887,18 @@ internal static class BZip2Decoder
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Grow(ref int[] tt, ref Span<int> block, ref int capacity, int length, int needed, int maxBlockLength)
+    private static void Grow(ref byte[] buffer, ref Span<byte> block, ref int capacity, int length, int needed, int maxBlockLength)
     {
         if (needed > maxBlockLength)
             ThrowDataError("block overrun");
 
-        int[] larger = ArrayPool<int>.Shared.Rent(Math.Min(maxBlockLength, Math.Max(needed, tt.Length * 2)));
-        tt.AsSpan(0, length).CopyTo(larger);
-        ArrayPool<int>.Shared.Return(tt);
+        byte[] larger = ArrayPool<byte>.Shared.Rent(Math.Min(maxBlockLength, Math.Max(needed, buffer.Length * 2)));
+        buffer.AsSpan(0, length).CopyTo(larger);
+        ArrayPool<byte>.Shared.Return(buffer);
 
-        tt = larger;
-        capacity = Math.Min(tt.Length, maxBlockLength);
-        block = tt.AsSpan(0, capacity);
+        buffer = larger;
+        capacity = Math.Min(buffer.Length, maxBlockLength);
+        block = buffer.AsSpan(0, capacity);
     }
 
     // Tops the bit buffer up to at least 56 bits, or as many as there are left.
@@ -841,6 +923,75 @@ internal static class BZip2Decoder
     }
 
     private static uint UpdateCrc(uint crc, ReadOnlySpan<byte> data)
+    {
+        if (Pclmulqdq.IsSupported && Ssse3.IsSupported && data.Length >= 128)
+            return UpdateCrcByFolding(crc, data);
+
+        return UpdateCrcByTable(crc, data);
+    }
+
+    // The data is a polynomial with one bit coefficients, and its CRC is the remainder of dividing it by the CRC polynomial.
+    // So 16 bytes can be moved further along the data by multiplying them by x to the power of the number of bits moved
+    // (modulo the CRC polynomial), and then xored into the bytes there. That's repeated until only 16 bytes and the tail are left.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static uint UpdateCrcByFolding(uint crc, ReadOnlySpan<byte> data)
+    {
+        Vector128<ulong> by64Bytes = _foldBy64Bytes;
+        Vector128<ulong> by16Bytes = _foldBy16Bytes;
+
+        Vector128<ulong> x0 = Load(data) ^ Vector128.Create(0UL, (ulong)crc << 32);
+        Vector128<ulong> x1 = Load(data[16..]);
+        Vector128<ulong> x2 = Load(data[32..]);
+        Vector128<ulong> x3 = Load(data[48..]);
+        data = data[64..];
+
+        while (data.Length >= 64)
+        {
+            x0 = Fold(x0, by64Bytes) ^ Load(data);
+            x1 = Fold(x1, by64Bytes) ^ Load(data[16..]);
+            x2 = Fold(x2, by64Bytes) ^ Load(data[32..]);
+            x3 = Fold(x3, by64Bytes) ^ Load(data[48..]);
+            data = data[64..];
+        }
+
+        x0 = Fold(x0, by16Bytes) ^ x1;
+        x0 = Fold(x0, by16Bytes) ^ x2;
+        x0 = Fold(x0, by16Bytes) ^ x3;
+
+        Span<byte> remaining = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt64BigEndian(remaining, x0.GetElement(1));
+        BinaryPrimitives.WriteUInt64BigEndian(remaining[8..], x0.GetElement(0));
+
+        return UpdateCrcByTable(UpdateCrcByTable(0, remaining), data);
+
+        // the first byte is the most significant
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector128<ulong> Load(ReadOnlySpan<byte> bytes) =>
+            Vector128.Shuffle(Vector128.Create(bytes[..16]), Vector128.Create((byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)).AsUInt64();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector128<ulong> Fold(Vector128<ulong> x, Vector128<ulong> by) =>
+            Pclmulqdq.CarrylessMultiply(x, by, 0x00) ^ Pclmulqdq.CarrylessMultiply(x, by, 0x11);
+    }
+
+    // The multipliers that move the lower and upper 8 bytes of a vector along by a number of bits.
+    private static Vector128<ulong> BuildFoldMultipliers(int bits)
+    {
+        return Vector128.Create(PowerOfX(bits), PowerOfX(bits + 64));
+
+        // x to the power of n, modulo the CRC polynomial
+        static ulong PowerOfX(int n)
+        {
+            uint remainder = 1;
+
+            for (int i = 0; i < n; i++)
+                remainder = (remainder & 0x80000000) != 0 ? (remainder << 1) ^ CrcPolynomial : remainder << 1;
+
+            return remainder;
+        }
+    }
+
+    private static uint UpdateCrcByTable(uint crc, ReadOnlySpan<byte> data)
     {
         ReadOnlySpan<uint> tables = _crcTables;
 
@@ -877,7 +1028,7 @@ internal static class BZip2Decoder
             uint crc = b << 24;
 
             for (int bit = 0; bit < 8; bit++)
-                crc = (crc & 0x80000000) != 0 ? (crc << 1) ^ 0x04C11DB7 : crc << 1;
+                crc = (crc & 0x80000000) != 0 ? (crc << 1) ^ CrcPolynomial : crc << 1;
 
             tables[b] = crc;
         }
@@ -904,6 +1055,9 @@ internal static class BZip2Decoder
     // The data can be given in pieces.
     private ref struct RunLengthDecoder
     {
+        // DecodeVectors compares each vector with the bytes up to 3 past it, and a run it finds can end 3 past it.
+        private const int MinVectorLength = 32 + 3;
+
         private readonly Span<byte> _destination;
         private int _previous;
         private int _runLength;
@@ -923,12 +1077,31 @@ internal static class BZip2Decoder
         public bool Decode(ReadOnlySpan<byte> source)
         {
             Span<byte> destination = _destination;
+            int read = 0;
             int written = Written;
             int previous = _previous;
             int runLength = _runLength;
 
-            foreach (byte b in source)
+            while (read < source.Length)
             {
+                // a run that started earlier has to be finished one byte at a time
+                if (Vector128.IsHardwareAccelerated && source.Length - read >= MinVectorLength && (runLength == 0 || (runLength < 4 && source[read] != previous)))
+                {
+                    int start = read;
+
+                    runLength = DecodeVectors(source, ref read, destination, ref written);
+
+                    if (read > start)
+                    {
+                        if (runLength > 0)
+                            previous = source[read - 1];
+
+                        continue;
+                    }
+                }
+
+                byte b = source[read++];
+
                 if (runLength == 4)
                 {
                     if (b > destination.Length - written)
@@ -969,6 +1142,65 @@ internal static class BZip2Decoder
             _runLength = runLength;
 
             return !Full;
+        }
+
+        // Decodes as much as it can a vector at a time, starting where no run is in progress.
+        // It stops near the end of either span, and returns the length of the run in progress there.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static int DecodeVectors(ReadOnlySpan<byte> source, ref int read, Span<byte> destination, ref int written)
+        {
+            int r = read;
+            int w = written;
+            int runLength = 0;
+
+            while (source.Length - r >= MinVectorLength && destination.Length - w >= MinVectorLength)
+            {
+                Vector256<byte> bytes = Vector256.Create(source.Slice(r, 32));
+                Vector256<byte> runs = Vector256.Equals(bytes, Vector256.Create(source.Slice(r + 1, 32)))
+                    & Vector256.Equals(bytes, Vector256.Create(source.Slice(r + 2, 32)))
+                    & Vector256.Equals(bytes, Vector256.Create(source.Slice(r + 3, 32)));
+
+                bytes.CopyTo(destination.Slice(w, 32));
+
+                uint runStarts = runs.ExtractMostSignificantBits();
+
+                if (runStarts == 0)
+                {
+                    r += 32;
+                    w += 32;
+
+                    // no run of four starts before here, but a shorter one could be in progress
+                    runLength = source[r - 1] != source[r - 2] ? 1 : source[r - 2] != source[r - 3] ? 2 : 3;
+                    continue;
+                }
+
+                int runStart = BitOperations.TrailingZeroCount(runStarts);
+                byte value = source[r + runStart];
+
+                destination.Slice(w + runStart, 4).Fill(value);
+                r += runStart + 4;
+                w += runStart + 4;
+                runLength = 4;
+
+                if (r == source.Length)
+                    break;
+
+                int count = source[r];
+
+                // the caller deals with the destination filling up
+                if (count > destination.Length - w)
+                    break;
+
+                destination.Slice(w, count).Fill(value);
+                r++;
+                w += count;
+                runLength = 0;
+            }
+
+            read = r;
+            written = w;
+
+            return runLength;
         }
     }
 

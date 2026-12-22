@@ -1,11 +1,9 @@
-﻿using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Jobs;
 
 namespace Heroes.MpqTool.Benchmarks;
 
 [MemoryDiagnoser]
-[SimpleJob(RuntimeMoniker.Net80)]
-[SimpleJob(RuntimeMoniker.Net90)]
 [SimpleJob(RuntimeMoniker.Net10_0)]
 public class MpqBenchmarks
 {
@@ -23,5 +21,28 @@ public class MpqBenchmarks
     public void ParseS2ma()
     {
         MpqHeroesFile.Open(Path.Join(_replaysFolder, _s2maFile));
+    }
+
+    [Benchmark]
+    public void DecompressReplay()
+    {
+        DecompressAll(_replayFile);
+    }
+
+    [Benchmark]
+    public void DecompressS2ma()
+    {
+        DecompressAll(_s2maFile);
+    }
+
+    private void DecompressAll(string file)
+    {
+        using MpqHeroesArchive archive = MpqHeroesFile.Open(Path.Join(_replaysFolder, file));
+
+        foreach (MpqHeroesArchiveEntry entry in archive.MpqArchiveEntries)
+        {
+            if (entry.Exists)
+                archive.DecompressEntry(entry).Dispose();
+        }
     }
 }

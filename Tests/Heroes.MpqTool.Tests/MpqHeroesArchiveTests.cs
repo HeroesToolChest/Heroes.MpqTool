@@ -1,4 +1,4 @@
-﻿using System.IO.Compression;
+using System.IO.Compression;
 using System.Security.Cryptography;
 
 namespace Heroes.MpqTool.Tests;
@@ -752,8 +752,8 @@ public class MpqHeroesArchiveTests
         Assert.AreEqual(0, stream.Position);
 
         byte[] header = ReadAll(stream);
-        CollectionAssert.AreEqual(new byte[] { (byte)'M', (byte)'P', (byte)'Q', expectedFourthByte }, header[..4]);
-        CollectionAssert.AreEqual(File.ReadAllBytes(Path.Join(_mpqDirectory, file))[..MpqHeroesArchive.HeaderSize], header);
+        Assert.AreSequenceEqual([(byte)'M', (byte)'P', (byte)'Q', expectedFourthByte], header[..4]);
+        Assert.AreSequenceEqual(File.ReadAllBytes(Path.Join(_mpqDirectory, file))[..MpqHeroesArchive.HeaderSize], header);
     }
 
     [TestMethod]
@@ -769,7 +769,7 @@ public class MpqHeroesArchiveTests
         using Stream stream = mpqHeroesArchive.GetHeaderBytes(size);
 
         // assert
-        CollectionAssert.AreEqual(File.ReadAllBytes(Path.Join(_mpqDirectory, _replayFile1))[..size], ReadAll(stream));
+        Assert.AreSequenceEqual(File.ReadAllBytes(Path.Join(_mpqDirectory, _replayFile1))[..size], ReadAll(stream));
     }
 
     [TestMethod]
@@ -832,7 +832,7 @@ public class MpqHeroesArchiveTests
         mpqHeroesArchive.GetHeaderBytes(buffer);
 
         // assert
-        CollectionAssert.AreEqual(expected, ReadAll(stream));
+        Assert.AreSequenceEqual(expected, ReadAll(stream));
         Assert.IsTrue(buffer.SequenceEqual(expected));
     }
 
@@ -851,7 +851,7 @@ public class MpqHeroesArchiveTests
         mpqHeroesArchive.GetHeaderBytes(buffer);
 
         // assert
-        CollectionAssert.AreEqual(expected, ReadAll(stream));
+        Assert.AreSequenceEqual(expected, ReadAll(stream));
         Assert.IsTrue(buffer.SequenceEqual(expected));
     }
 

@@ -95,7 +95,7 @@ public class BitReaderTests
             results[i] = bitReader.ReadBits(bitCounts[i]);
 
         // assert
-        CollectionAssert.AreEqual(expected, results);
+        Assert.AreSequenceEqual(expected, results);
     }
 
     [TestMethod]
@@ -277,7 +277,7 @@ public class BitReaderTests
             results[i] = bitReader.ReadBoolean();
 
         // assert
-        Assert.AreSequenceEqual(new[] { true, false, true, false, false, false, false, false }, results);
+        Assert.AreSequenceEqual([true, false, true, false, false, false, false, false], results);
     }
 
     [TestMethod]
@@ -308,7 +308,7 @@ public class BitReaderTests
         bool[] result = bitReader.ReadBitArray(10);
 
         // assert
-        Assert.AreSequenceEqual(new[] { true, false, true, false, false, false, false, false, false, true }, result);
+        Assert.AreSequenceEqual([true, false, true, false, false, false, false, false, false, true], result);
     }
 
     [TestMethod]
@@ -321,7 +321,7 @@ public class BitReaderTests
         bool[] result = bitReader.ReadBitArray(10u);
 
         // assert
-        Assert.AreSequenceEqual(new[] { true, false, true, false, false, false, false, false, false, true }, result);
+        Assert.AreSequenceEqual([true, false, true, false, false, false, false, false, false, true], result);
     }
 
     [TestMethod]
@@ -335,7 +335,7 @@ public class BitReaderTests
         bitReader.ReadBitArray(destination);
 
         // assert
-        Assert.AreSequenceEqual(new[] { true, false, true, false, false, false, false, false, false, true }, destination);
+        Assert.AreSequenceEqual([true, false, true, false, false, false, false, false, false, true], destination);
     }
 
     [TestMethod]
@@ -350,7 +350,7 @@ public class BitReaderTests
         bitReader.ReadBitArray(destination);
 
         // assert
-        Assert.AreSequenceEqual(new[] { true, false, true, false, false, false, false, false, false, true }, destination.ToArray());
+        Assert.AreSequenceEqual([true, false, true, false, false, false, false, false, false, true], destination.ToArray());
     }
 
     [TestMethod]
